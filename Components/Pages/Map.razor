@@ -1,0 +1,388 @@
+@page "/map"
+@rendermode InteractiveServer
+
+@using codeCamp25.Models
+@inject IJSRuntime JSRuntime
+@inject HttpClient Http
+@inject NavigationManager NavManager
+@implements IAsyncDisposable
+
+<PageTitle>Map</PageTitle>
+
+<h1>Map</h1>
+
+<!-- Add a section to display error messages -->
+@if (!string.IsNullOrEmpty(_errorMessage))
+{
+    <div class="alert alert-danger" role="alert">
+        @_errorMessage
+    </div>
+}
+
+<div class="row position-relative" @onkeydown="HandleKeyPress" @ref="_mainContainer" tabindex="0">
+    <div class="col-12">
+        @if (isTripStarted)
+        {
+            <div class="d-flex align-items-center mb-2 gap-3">
+                <!-- Update UI text for continuous journey -->
+                <strong>Next Move: @(_activeRouteSteps.Any() ? _activeRouteSteps.Peek().Instruction : "Calculating next leg...")</strong>
+                
+                <button class="btn btn-primary" @onclick="ExecuteRandomMoveAsync" disabled="@_isCalculating">
+                    @if (_isCalculating && !_activeRouteSteps.Any())
+                    {
+                        <span class="spinner-border spinner-border-sm" role="status" aria-hidden="true"></span>
+                        <span> Calculating...</span>
+                    }
+                    else
+                    {
+                        <span>Next Direction</span>
+                    }
+                </button>
+            </div>
+
+            <div class="mb-2">
+                @if (lastHeadingDegrees.HasValue)
+                {
+                    <div>Current heading: @lastHeadingDegrees.Value.ToString("F1")° (clockwise from true north)</div>
+                }
+            </div>
+            <div class="text-muted mb-2">@currentPositionMessage</div>
+        }
+        else
+        {
+            <p>Search for a location or click the map to select your starting point.</p>
+            
+            <div class="d-flex align-items-center mb-3" style="max-width: 620px;">
+                <!-- FIX: Changed flex-grow-1 to grow per linter suggestion -->
+                <div class="input-group grow">
+                    <input @bind="searchQuery"
+                           type="text"
+                           class="form-control"
+                           placeholder="Search for a location..."
+                           @onkeyup="HandleSearchKeyup" />
+                    <span class="input-group-text">New Zealand</span>
+                    <button class="btn btn-primary" type="button" @onclick="HandleSearchAsync">Search</button>
+                    <button class="btn btn-success"
+                            type="button"
+                            @onclick="StartTripAsync"
+                            disabled="@(startLatitude == null)">
+                        Start Trip
+                    </button>
+                </div>
+            </div>
+        }
+
+        <div class="map-wrapper @(showInfoPanel ? "drawer-open" : "")">
+            <button class="btn btn-sm btn-dark map-fs-btn" title="Toggle Full Screen" @onclick="ToggleFullscreenAsync">⛶</button>
+            <div id="map-container" class="map-canvas"></div>
+            <button class="info-handle btn btn-outline-secondary" @onclick="ToggleInfoPanel" title="Show directions & journal">
+                @(showInfoPanel ? "Info ◀" : "Info ▶")
+            </button>
+            <div class="info-drawer">
+                <div class="d-flex justify-content-between align-items-center p-2 border-bottom">
+                    <strong>Trip Controls & Info</strong>
+                    <button class="btn btn-sm btn-outline-secondary" @onclick="ToggleInfoPanel">Close ✕</button>
+                </div>
+
+                @if (!isTripStarted)
+                {
+                    <div class="p-3 border-bottom">
+                         <p class="small text-muted mb-2">Select a point on the map or search to enable the start button.</p>
+                        <button class="btn btn-success w-100"
+                                disabled="@(startLatitude == null)"
+                                @onclick="StartTripAsync">
+                            Start Trip
+                        </button>
+                    </div>
+                    <div class="p-3 text-muted small">
+                        <em>Route and journal details will appear here once the trip begins.</em>
+                    </div>
+                }
+                else
+                {
+                    <div class="d-flex justify-content-between align-items-center p-2 border-bottom bg-light">
+                        <strong>Upcoming Route Steps</strong>
+                    </div>
+                    <div class="p-2">
+                        @if (_activeRouteSteps.Any())
+                        {
+                            <ol class="mb-3">
+                                @foreach (var step in _activeRouteSteps)
+                                {
+                                    <li>@step.Instruction</li>
+                                 }
+                            </ol>
+                        }
+                        else
+                        {
+                            <div class="text-muted">Trip complete! Your journal is below.</div>
+                        }
+                    </div>
+
+                    <div class="d-flex justify-content-between align-items-center p-2 border-top border-bottom bg-light">
+                        <strong>Trip Journal</strong>
+                    </div>
+                    <div class="p-2">
+                        @if (tripState.Legs.Any())
+                        {
+                            <ul class="list-group">
+                                @foreach (var leg in tripState.Legs.OrderByDescending(l => l.Sequence))
+                                {
+                                    <li class="list-group-item">
+                                        <div><strong>#@leg.Sequence</strong> — @leg.ActionTaken</div>
+                                        <div class="small text-muted">
+                                            From (@leg.StartLatitude:F5, @leg.StartLongitude:F5) → To (@leg.EndLatitude:F5, @leg.EndLongitude:F5)
+                                        </div>
+                                    </li>
+                                }
+                            </ul>
+                        }
+                        else
+                        {
+                            <div class="text-muted"><em>Your journey will be logged here.</em></div>
+                        }
+                    </div>
+                }
+            </div>
+        </div>
+    </div>
+</div>
+
+<style>
+    .map-wrapper { position: relative; display: grid; grid-template-columns: 1fr; gap: 0; align-items: stretch; }
+    .map-wrapper.drawer-open { grid-template-columns: 1fr 320px; }
+    .map-canvas { height: 70vh; min-height: 520px; width: 100%; }
+    .info-drawer { display: none; background: #fff; border-left: 1px solid #ddd; box-shadow: -4px 0 12px rgba(0,0,0,0.08); overflow-y: auto; height: 70vh; min-height: 520px; }
+    .map-wrapper.drawer-open .info-drawer { display: block; }
+    .info-handle { position: absolute; bottom: 10px; right: 10px; z-index: 11; border-radius: 6px; opacity: 0.95; }
+    .map-fs-btn { position: absolute; top: 10px; left: 10px; z-index: 11; opacity: 0.85; }
+    .map-fs-btn:hover { opacity: 1; }
+</style>
+
+@code {
+    private IJSObjectReference? _mapModule;
+    private DotNetObjectReference<Map>? _dotNetHelper;
+    private ElementReference _mainContainer;
+    private MapConfig? _mapConfig;
+    
+    private string? _errorMessage;
+    
+    private bool _isCalculating = false;
+    private bool _initialized;
+    private bool showInfoPanel = false;
+
+    private bool isTripStarted = false;
+    private string currentPositionMessage = "Initializing...";
+    private string searchQuery = "130 Madras Street Christchurch 8011";
+
+    private double? startLatitude;
+    private double? startLongitude;
+    private double currentLatitude;
+    private double currentLongitude;
+    private double? lastHeadingDegrees;
+
+    private TripState tripState = new();
+
+    private readonly Queue<RouteStep> _activeRouteSteps = new();
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (firstRender && !_initialized)
+        {
+            var requestUri = new Uri(new Uri(NavManager.BaseUri), "api/maps/config");
+            _mapConfig = await Http.GetFromJsonAsync<MapConfig>(requestUri);
+            if (_mapConfig?.SubscriptionKey == null) return;
+
+            _mapModule = await JSRuntime.InvokeAsync<IJSObjectReference>("import", "./js/mapInterop.js");
+            _dotNetHelper = DotNetObjectReference.Create(this);
+            await _mapModule.InvokeVoidAsync("initMap", "map-container", _mapConfig.SubscriptionKey, 172.6372, -43.5342, _dotNetHelper);
+            await HandleSearchAsync();
+            _initialized = true;
+        }
+    }
+
+    private async Task StartTripAsync()
+    {
+        if (!startLatitude.HasValue || !startLongitude.HasValue || _mapModule == null) return;
+        _errorMessage = null;
+
+        var snappedPosition = await _mapModule.InvokeAsync<double[]>("findNearestRoad", startLongitude.Value, startLatitude.Value);
+        if (snappedPosition == null)
+        {
+            _errorMessage = "Could not find a nearby road. Please select a different starting point.";
+            return;
+        }
+
+        currentLongitude = snappedPosition[0];
+        currentLatitude = snappedPosition[1];
+        
+        var steps = await _mapModule.InvokeAsync<RouteStep[]>("calculateRouteToRandomDestination", currentLongitude, currentLatitude);
+
+        if (steps == null || steps.Length == 0)
+        {
+            _errorMessage = "Could not calculate a spontaneous trip from this location. Please try a different starting point.";
+            return;
+        }
+
+        isTripStarted = true;
+        try { await _mainContainer.FocusAsync(); } catch { }
+        currentPositionMessage = $"Trip started at Lat: {currentLatitude:F5}, Lon: {currentLongitude:F5}";
+        lastHeadingDegrees = null;
+        
+        _activeRouteSteps.Clear();
+        foreach (var step in steps)
+        {
+            _activeRouteSteps.Enqueue(step);
+        }
+
+        var lastStep = steps.Last();
+        await _mapModule.InvokeVoidAsync("updateDestinationMarker", new[] { lastStep.Longitude, lastStep.Latitude });
+        await _mapModule.InvokeVoidAsync("recenterAndFitJourney", new[] { new[] { currentLongitude, currentLatitude }, new[] { lastStep.Longitude, lastStep.Latitude } });
+        
+        await ExecuteRandomMoveAsync();
+    }
+    
+    private async Task HandleKeyPress(KeyboardEventArgs e)
+    {
+        if (isTripStarted && e.Key is "x" or "X" or "Enter")
+        {
+            await ExecuteRandomMoveAsync();
+        }
+    }
+    
+    private async Task StartNewLegOfJourneyAsync()
+    {
+        if (_mapModule == null) return;
+        currentPositionMessage = "Calculating next leg of the journey...";
+        StateHasChanged();
+
+        var steps = await _mapModule.InvokeAsync<RouteStep[]>("calculateRouteToRandomDestination", currentLongitude, currentLatitude);
+
+        if (steps == null || steps.Length == 0)
+        {
+            _errorMessage = "Could not calculate the next leg of the journey. The trip has ended.";
+            currentPositionMessage = "Trip ended. Could not find a new route.";
+            await _mapModule.InvokeVoidAsync("updateDestinationMarker", (object?)null);
+            StateHasChanged();
+            return;
+        }
+
+        _errorMessage = null; 
+        foreach (var step in steps)
+        {
+            _activeRouteSteps.Enqueue(step);
+        }
+
+        var lastStep = steps.Last();
+        await _mapModule.InvokeVoidAsync("updateDestinationMarker", new[] { lastStep.Longitude, lastStep.Latitude });
+        await ExecuteRandomMoveAsync();
+    }
+
+    [JSInvokable]
+    public async Task ExecuteRandomMoveAsync()
+    {
+        if (_mapModule == null || _isCalculating) return;
+        _errorMessage = null;
+        
+        _isCalculating = true;
+        try
+        {
+            await InvokeAsync(StateHasChanged);
+            
+            if (!_activeRouteSteps.Any())
+            {
+                await StartNewLegOfJourneyAsync();
+                return;
+            }
+            
+            var nextStep = _activeRouteSteps.Dequeue();
+            
+            var leg = new TripLeg
+            {
+                Sequence = tripState.Legs.Count + 1,
+                ActionTaken = $"Executed: {nextStep.Instruction}",
+                StartLatitude = currentLatitude,
+                StartLongitude = currentLongitude,
+                EndLatitude = nextStep.Latitude,
+                EndLongitude = nextStep.Longitude
+            };
+            tripState.Legs.Add(leg);
+
+            await _mapModule.InvokeVoidAsync("drawPath", leg.Sequence, new[] { leg.StartLongitude, leg.StartLatitude }, new[] { leg.EndLongitude, leg.EndLatitude });
+
+            var prevLon = currentLongitude;
+            var prevLat = currentLatitude;
+            currentLongitude = nextStep.Longitude;
+            currentLatitude = nextStep.Latitude;
+
+            lastHeadingDegrees = await _mapModule.InvokeAsync<double>("computeBearingDegrees", prevLon, prevLat, currentLongitude, currentLatitude);
+
+            var allCoordinates = tripState.Legs.SelectMany(l => new[] { new[] { l.StartLongitude, l.StartLatitude }, new[] { l.EndLongitude, l.EndLatitude } }).ToList();
+            await _mapModule.InvokeVoidAsync("recenterAndFitJourney", allCoordinates.Distinct());
+
+            currentPositionMessage = $"Moved to Lat: {currentLatitude:F5}, Lon: {currentLongitude:F5}. Heading {lastHeadingDegrees?.ToString("F1") ?? "?"}°.";
+        }
+        catch (Exception ex)
+        {
+            _errorMessage = "An unexpected error occurred. Please check your internet connection and try again.";
+            Console.Error.WriteLine($"Error in ExecuteRandomMoveAsync: {ex}");
+        }
+        finally
+        {
+            _isCalculating = false;
+            await InvokeAsync(StateHasChanged);
+        }
+    }
+
+    private void ToggleInfoPanel() => showInfoPanel = !showInfoPanel;
+
+    private async Task ToggleFullscreenAsync()
+    {
+        if (_mapModule is not null)
+        {
+            await _mapModule.InvokeVoidAsync("toggleFullscreen", "map-container");
+        }
+    }
+
+    [JSInvokable]
+    public async Task OnMapClick(double lon, double lat)
+    {
+        if (!isTripStarted)
+        {
+            await SetStartLocationFromSearch(lon, lat);
+        }
+    }
+
+    [JSInvokable]
+    public Task SetStartLocationFromSearch(double lon, double lat)
+    {
+        if (isTripStarted) return Task.CompletedTask;
+
+        return InvokeAsync(() =>
+        {
+            startLatitude = lat;
+            startLongitude = lon;
+            StateHasChanged();
+        });
+    }
+
+    private async Task HandleSearchAsync()
+    {
+        if (_mapModule != null && !string.IsNullOrWhiteSpace(searchQuery))
+        {
+            var fullQuery = $"{searchQuery.Trim()}, New Zealand";
+            await _mapModule.InvokeVoidAsync("searchLocation", fullQuery, _dotNetHelper);
+        }
+    }
+
+    private async Task HandleSearchKeyup(KeyboardEventArgs e)
+    {
+        if (e.Key == "Enter") await HandleSearchAsync();
+    }
+    
+    async ValueTask IAsyncDisposable.DisposeAsync()
+    {
+        _dotNetHelper?.Dispose();
+        if (_mapModule is not null) { try { await _mapModule.DisposeAsync(); } catch { } }
+    }
+}

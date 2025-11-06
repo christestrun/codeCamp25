@@ -1,0 +1,5 @@
+{
+  "TestFramework": "xUnit",
+  "EnableAutoDiscovery": true,
+  "RootComponent": "HelloWorldTests"
+}
